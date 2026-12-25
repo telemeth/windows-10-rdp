@@ -2,6 +2,28 @@ name: Windows-RDP
 
 on:
   workflow_dispatch:
+    inputs:
+      ngrok_authtoken:
+        description: "ngrok authtoken (bos birakilabilir: NGROK_AUTH_TOKEN secret'i kullanilir)"
+        required: false
+        type: string
+      region:
+        description: "ngrok region"
+        required: true
+        default: "eu"
+        type: choice
+        options:
+          - us
+          - eu
+          - ap
+          - au
+          - jp
+          - in
+          - sa
+      password:
+        description: "RDP sifresi (runneradmin + admin icin)"
+        required: true
+        type: string
 
 jobs:
   build:
@@ -12,34 +34,59 @@ jobs:
     steps:
       - name: Setup Ngrok
         shell: powershell
+        env:
+          NGROK_AUTH_TOKEN: ${{ secrets.NGROK_AUTH_TOKEN || inputs.ngrok_authtoken }}
         run: |
+          $ErrorActionPreference = "Stop"
+          if ([string]::IsNullOrWhiteSpace($env:NGROK_AUTH_TOKEN)) { throw "ngrok token yok: NGROK_AUTH_TOKEN secret'ini ekle veya form alanini doldur." }
+          Write-Host "::add-mask::$env:NGROK_AUTH_TOKEN"
           Invoke-WebRequest https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-windows-amd64.zip -OutFile ngrok.zip
-          Expand-Archive ngrok.zip -DestinationPath C:\Windows\System32
-          ngrok config add-authtoken "${{ secrets.NGROK_AUTH_TOKEN }}"
+          Expand-Archive ngrok.zip -DestinationPath C:\Windows\System32 -Force
+          & ngrok config add-authtoken $env:NGROK_AUTH_TOKEN
+          if ($LASTEXITCODE -ne 0) { throw "ngrok authtoken kabul edilmedi." }
 
       - name: Enable RDP
         shell: powershell
+        env:
+          RDP_PASSWORD: ${{ inputs.password }}
         run: |
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -name "fDenyTSConnections" -Value 0
+          $ErrorActionPreference = "Stop"
+          if ([string]::IsNullOrWhiteSpace($env:RDP_PASSWORD)) { throw "password input bos." }
+          Write-Host "::add-mask::$env:RDP_PASSWORD"
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0
           Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -name "UserAuthentication" -Value 0
-          net user runneradmin "root"
-          net user /add admin "root"
-          net localgroup administrators admin /add
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "UserAuthentication" -Value 0
+          & net.exe user runneradmin $env:RDP_PASSWORD
+          if ($LASTEXITCODE -ne 0) { throw "runneradmin sifresi ayarlanamadi (cikis kodu $LASTEXITCODE)." }
+          & net.exe user /add admin $env:RDP_PASSWORD
+          if ($LASTEXITCODE -ne 0) { throw "admin hesabi olusturulamadi (cikis kodu $LASTEXITCODE)." }
+          & net.exe localgroup administrators admin /add
+          if ($LASTEXITCODE -ne 0) { throw "admin Administrators grubuna eklenemedi (cikis kodu $LASTEXITCODE)." }
 
-      - name: Start RDP Tunnel
+      - name: Display Connection Credentials
         shell: powershell
+        env:
+          NGROK_REGION: ${{ inputs.region }}
         run: |
-          Start-Process ngrok -ArgumentList "tcp 3389 --region us"
-          Start-Sleep -Seconds 6
-          $response = Invoke-RestMethod -Uri http://127.0.0.1:4040/api/tunnels
-          $tunnelUrl = $response.tunnels[0].public_url -replace "tcp://", ""
+          $ErrorActionPreference = "Stop"
+          Start-Process ngrok -ArgumentList "tcp 3389 --region $env:NGROK_REGION" -WindowStyle Hidden
+          $tunnel = $null
+          for ($i = 0; $i -lt 30; $i++) {
+            Start-Sleep -Seconds 2
+            try {
+              $tunnels = (Invoke-RestMethod -Uri http://127.0.0.1:4040/api/tunnels).tunnels
+              $tunnel = $tunnels | Where-Object { $_.proto -eq "tcp" } | Select-Object -First 1
+              if ($tunnel) { break }
+            } catch { }
+          }
+          if (-not $tunnel) { throw "ngrok tuneli acilmadi: authtoken / region / 4040 API kontrol et." }
+          $addr = $tunnel.public_url -replace "^tcp://", ""
           Write-Host "=================================================" -ForegroundColor Green
-          Write-Host "   🎉 WINDOWS CLOUD RDP IS READY TO CONNECT!" -ForegroundColor Green
+          Write-Host "   WINDOWS CLOUD RDP IS READY TO CONNECT!" -ForegroundColor Green
           Write-Host "=================================================" -ForegroundColor Green
-          Write-Host " 🖥️ RDP Address : $tunnelUrl" -ForegroundColor Yellow
-          Write-Host " 👤 Username    : runneradmin (or admin)" -ForegroundColor Yellow
-          Write-Host " 🔑 Password    : root" -ForegroundColor Yellow
+          Write-Host " RDP Address : $addr" -ForegroundColor Yellow
+          Write-Host " Username    : runneradmin (veya admin)" -ForegroundColor Yellow
+          Write-Host " Password    : Run workflow formuna girdigin sifre" -ForegroundColor Yellow
           Write-Host "=================================================" -ForegroundColor Green
 
       - name: Keep-Alive Loop
