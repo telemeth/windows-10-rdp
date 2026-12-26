@@ -41,13 +41,20 @@ jobs:
         env:
           NGROK_AUTH_TOKEN: ${{ secrets.NGROK_AUTH_TOKEN || inputs.ngrok_authtoken }}
         run: |
-          $ErrorActionPreference = "Stop"
-          if ([string]::IsNullOrWhiteSpace($env:NGROK_AUTH_TOKEN)) { throw "ngrok token yok: NGROK_AUTH_TOKEN secret'ini ekle veya form alanini doldur." }
+          $ErrorActionPreference = "Continue"
+          if ([string]::IsNullOrWhiteSpace($env:NGROK_AUTH_TOKEN)) {
+            Write-Host "ngrok token yok; ngrok atlanacak (Pinggy kullanilacak)."
+            exit 0
+          }
           Write-Host "::add-mask::$env:NGROK_AUTH_TOKEN"
-          Invoke-WebRequest https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-windows-amd64.zip -OutFile ngrok.zip
-          Expand-Archive ngrok.zip -DestinationPath C:\Windows\System32 -Force
-          & ngrok config add-authtoken $env:NGROK_AUTH_TOKEN
-          if ($LASTEXITCODE -ne 0) { throw "ngrok authtoken kabul edilmedi." }
+          try {
+            Invoke-WebRequest https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-windows-amd64.zip -OutFile ngrok.zip
+            Expand-Archive ngrok.zip -DestinationPath C:\Windows\System32 -Force
+            & ngrok config add-authtoken $env:NGROK_AUTH_TOKEN
+            Write-Host "ngrok hazir; TCP izni varsa kullanilir, yoksa Pinggy'ye dusulur."
+          } catch {
+            Write-Host "ngrok kurulumu basarisiz: $($_.Exception.Message)"
+          }
 
       - name: Enable RDP
         shell: powershell
@@ -78,24 +85,57 @@ jobs:
           NGROK_REGION: ${{ inputs.region }}
         run: |
           $ErrorActionPreference = "Stop"
-          Start-Process ngrok -ArgumentList "tcp 3389 --region $env:NGROK_REGION" -WindowStyle Hidden
-          $tunnel = $null
-          for ($i = 0; $i -lt 30; $i++) {
-            Start-Sleep -Seconds 2
-            try {
-              $tunnels = (Invoke-RestMethod -Uri http://127.0.0.1:4040/api/tunnels).tunnels
-              $tunnel = $tunnels | Where-Object { $_.proto -eq "tcp" } | Select-Object -First 1
-              if ($tunnel) { break }
-            } catch { }
+          $addr = $null
+          $provider = $null
+          if (Get-Command ngrok -ErrorAction SilentlyContinue) {
+            Start-Process ngrok -ArgumentList "tcp 3389 --region $env:NGROK_REGION" -WindowStyle Hidden
+            for ($i = 0; $i -lt 6; $i++) {
+              Start-Sleep -Seconds 2
+              try {
+                $tunnels = (Invoke-RestMethod -Uri http://127.0.0.1:4040/api/tunnels -TimeoutSec 3).tunnels
+                $tunnel = $tunnels | Where-Object { $_.proto -eq "tcp" } | Select-Object -First 1
+                if ($tunnel) { $addr = $tunnel.public_url -replace "^tcp://", ""; $provider = "ngrok"; break }
+              } catch { }
+            }
+            if (-not $addr) {
+              Get-Process ngrok -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+              Write-Host "ngrok TCP tuneli acilmadi (ucretsiz planda kart dogrulamasi gerekebilir: ERR_NGROK_8013). Pinggy'ye geciliyor."
+            }
           }
-          if (-not $tunnel) { throw "ngrok tuneli acilmadi: authtoken / region / 4040 API kontrol et." }
-          $addr = $tunnel.public_url -replace "^tcp://", ""
+          if (-not $addr) {
+            $dir = Join-Path $env:TEMP "pinggy"
+            New-Item -ItemType Directory -Force -Path $dir | Out-Null
+            $ask = Join-Path $dir "askpass.bat"
+            Set-Content -Path $ask -Value "@echo off`r`necho.`r`n" -Encoding ASCII
+            $in = Join-Path $dir "stdin.txt"
+            [System.IO.File]::WriteAllText($in, "")
+            $out = Join-Path $dir "stdout.txt"
+            $err = Join-Path $dir "stderr.txt"
+            $env:SSH_ASKPASS = $ask
+            $env:SSH_ASKPASS_REQUIRE = "force"
+            $env:DISPLAY = "localhost:0"
+            $ssh = (Get-Command ssh -ErrorAction Stop).Source
+            $sshArgs = "-o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -p 443 -R0:localhost:3389 tcp@free.pinggy.io"
+            Start-Process -FilePath $ssh -ArgumentList $sshArgs -RedirectStandardInput $in -RedirectStandardOutput $out -RedirectStandardError $err -WindowStyle Hidden
+            for ($i = 0; $i -lt 15; $i++) {
+              Start-Sleep -Seconds 2
+              $txt = Get-Content $out -Raw -ErrorAction SilentlyContinue
+              if ($txt -and $txt -match "tcp://([^\s]+)") { $addr = $Matches[1]; $provider = "pinggy"; break }
+            }
+            if (-not $addr) {
+              Write-Host "--- pinggy stdout ---"; Get-Content $out -ErrorAction SilentlyContinue
+              Write-Host "--- pinggy stderr ---"; Get-Content $err -ErrorAction SilentlyContinue
+              throw "Tunel acilmadi (ngrok + pinggy denendi)."
+            }
+          }
           Write-Host "=================================================" -ForegroundColor Green
           Write-Host "   WINDOWS CLOUD RDP IS READY TO CONNECT!" -ForegroundColor Green
           Write-Host "=================================================" -ForegroundColor Green
+          Write-Host " Provider    : $provider" -ForegroundColor Yellow
           Write-Host " RDP Address : $addr" -ForegroundColor Yellow
           Write-Host " Username    : runneradmin (veya admin)" -ForegroundColor Yellow
           Write-Host " Password    : Run workflow formuna girdigin sifre" -ForegroundColor Yellow
+          if ($provider -eq "pinggy") { Write-Host " Note        : Pinggy ucretsiz tunel 60 dakika sonra kapanir." -ForegroundColor Yellow }
           Write-Host "=================================================" -ForegroundColor Green
           $statusBody = @{
             state       = "success"
