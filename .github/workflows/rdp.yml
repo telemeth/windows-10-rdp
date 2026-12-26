@@ -51,21 +51,26 @@ jobs:
 
       - name: Enable RDP
         shell: powershell
-        env:
-          RDP_PASSWORD: ${{ inputs.password }}
         run: |
           $ErrorActionPreference = "Stop"
-          if ([string]::IsNullOrWhiteSpace($env:RDP_PASSWORD)) { throw "password input bos." }
-          Write-Host "::add-mask::$env:RDP_PASSWORD"
+          $payload = Get-Content $env:GITHUB_EVENT_PATH -Raw | ConvertFrom-Json
+          $pw = [string]$payload.inputs.password
+          if ([string]::IsNullOrWhiteSpace($pw)) { throw "password input bos." }
+          Write-Host "::add-mask::$pw"
+          $sec = ConvertTo-SecureString $pw -AsPlainText -Force
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0
           Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "UserAuthentication" -Value 0
-          & net.exe user runneradmin $env:RDP_PASSWORD
-          if ($LASTEXITCODE -ne 0) { throw "runneradmin sifresi ayarlanamadi (cikis kodu $LASTEXITCODE)." }
-          & net.exe user /add admin $env:RDP_PASSWORD
-          if ($LASTEXITCODE -ne 0) { throw "admin hesabi olusturulamadi (cikis kodu $LASTEXITCODE)." }
-          & net.exe localgroup administrators admin /add
-          if ($LASTEXITCODE -ne 0) { throw "admin Administrators grubuna eklenemedi (cikis kodu $LASTEXITCODE)." }
+          Set-LocalUser -Name runneradmin -Password $sec
+          if (-not (Get-LocalUser -Name admin -ErrorAction SilentlyContinue)) {
+            New-LocalUser -Name admin -Password $sec -FullName "RDP Admin" -PasswordNeverExpires | Out-Null
+          } else {
+            Set-LocalUser -Name admin -Password $sec
+          }
+          $adminGroup = (Get-LocalGroup -SID 'S-1-5-32-544').Name
+          $members = Get-LocalGroupMember -Group $adminGroup | ForEach-Object { $_.Name -replace '^.*\\', '' }
+          if ('admin' -notin $members) { Add-LocalGroupMember -Group $adminGroup -Member admin }
+          Write-Host "RDP enabled; runneradmin + admin ready."
 
       - name: Display Connection Credentials
         shell: powershell
