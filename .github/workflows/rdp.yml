@@ -79,76 +79,112 @@ jobs:
           if ('admin' -notin $members) { Add-LocalGroupMember -Group $adminGroup -Member admin }
           Write-Host "RDP enabled; runneradmin + admin ready."
 
-      - name: Display Connection Credentials
+      - name: Display Connection Credentials + Keep-Alive
         shell: powershell
         env:
           NGROK_REGION: ${{ inputs.region }}
         run: |
           $ErrorActionPreference = "Stop"
-          $addr = $null
-          $provider = $null
-          if (Get-Command ngrok -ErrorAction SilentlyContinue) {
-            Start-Process ngrok -ArgumentList "tcp 3389 --region $env:NGROK_REGION" -WindowStyle Hidden
-            for ($i = 0; $i -lt 6; $i++) {
-              Start-Sleep -Seconds 2
-              try {
-                $tunnels = (Invoke-RestMethod -Uri http://127.0.0.1:4040/api/tunnels -TimeoutSec 3).tunnels
-                $tunnel = $tunnels | Where-Object { $_.proto -eq "tcp" } | Select-Object -First 1
-                if ($tunnel) { $addr = $tunnel.public_url -replace "^tcp://", ""; $provider = "ngrok"; break }
-              } catch { }
-            }
-            if (-not $addr) {
-              Get-Process ngrok -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-              Write-Host "ngrok TCP tuneli acilmadi (ucretsiz planda kart dogrulamasi gerekebilir: ERR_NGROK_8013). Pinggy'ye geciliyor."
-            }
+
+          function Publish-RdpStatus([string]$addr, [string]$provider) {
+            $statusBody = @{
+              state       = "success"
+              context     = "rdp-address"
+              description = "runneradmin@$addr"
+              target_url  = "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            } | ConvertTo-Json
+            Invoke-RestMethod -Uri "https://api.github.com/repos/${{ github.repository }}/statuses/${{ github.sha }}" -Method Post -Headers @{ Authorization = "Bearer ${{ github.token }}"; Accept = "application/vnd.github+json" } -Body $statusBody -ContentType "application/json" | Out-Null
+            Write-Host "=================================================" -ForegroundColor Green
+            Write-Host "   WINDOWS CLOUD RDP IS READY TO CONNECT!" -ForegroundColor Green
+            Write-Host "   Provider    : $provider" -ForegroundColor Yellow
+            Write-Host "   RDP Address : $addr" -ForegroundColor Yellow
+            Write-Host "   Username    : runneradmin (veya admin)" -ForegroundColor Yellow
+            Write-Host "   Password    : Run workflow formuna girdigin sifre" -ForegroundColor Yellow
+            if ($provider -eq "pinggy") { Write-Host "   Not         : Pinggy ucretsiz tunel ~60 dk sonra yenilenir; yeni adres burada ve rdp-address status'unda gorunur." -ForegroundColor Yellow }
+            Write-Host "=================================================" -ForegroundColor Green
           }
-          if (-not $addr) {
+
+          function Start-PinggyTunnel {
             $dir = Join-Path $env:TEMP "pinggy"
             New-Item -ItemType Directory -Force -Path $dir | Out-Null
+            $stamp = Get-Date -Format "HHmmssfff"
             $ask = Join-Path $dir "askpass.bat"
             Set-Content -Path $ask -Value "@echo off`r`necho.`r`n" -Encoding ASCII
             $in = Join-Path $dir "stdin.txt"
             [System.IO.File]::WriteAllText($in, "")
-            $out = Join-Path $dir "stdout.txt"
-            $err = Join-Path $dir "stderr.txt"
+            $out = Join-Path $dir "stdout-$stamp.txt"
+            $err = Join-Path $dir "stderr-$stamp.txt"
             $env:SSH_ASKPASS = $ask
             $env:SSH_ASKPASS_REQUIRE = "force"
             $env:DISPLAY = "localhost:0"
             $ssh = (Get-Command ssh -ErrorAction Stop).Source
             $sshArgs = "-o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -p 443 -R0:localhost:3389 tcp@free.pinggy.io"
-            Start-Process -FilePath $ssh -ArgumentList $sshArgs -RedirectStandardInput $in -RedirectStandardOutput $out -RedirectStandardError $err -WindowStyle Hidden
-            for ($i = 0; $i -lt 15; $i++) {
+            $p = Start-Process -FilePath $ssh -ArgumentList $sshArgs -RedirectStandardInput $in -RedirectStandardOutput $out -RedirectStandardError $err -PassThru -WindowStyle Hidden
+            $addr = $null
+            for ($i = 0; $i -lt 20; $i++) {
               Start-Sleep -Seconds 2
+              if ($p.HasExited) { break }
               $txt = Get-Content $out -Raw -ErrorAction SilentlyContinue
-              if ($txt -and $txt -match "tcp://([^\s]+)") { $addr = $Matches[1]; $provider = "pinggy"; break }
+              if ($txt -and $txt -match "tcp://([^\s]+)") { $addr = $Matches[1]; break }
             }
             if (-not $addr) {
-              Write-Host "--- pinggy stdout ---"; Get-Content $out -ErrorAction SilentlyContinue
-              Write-Host "--- pinggy stderr ---"; Get-Content $err -ErrorAction SilentlyContinue
-              throw "Tunel acilmadi (ngrok + pinggy denendi)."
+              Write-Host "pinggy basarisiz. stdout son satirlar:"
+              Get-Content $out -ErrorAction SilentlyContinue | Select-Object -Last 6 | ForEach-Object { Write-Host "  $_" }
+              Write-Host "pinggy stderr son satirlar:"
+              Get-Content $err -ErrorAction SilentlyContinue | Select-Object -Last 6 | ForEach-Object { Write-Host "  $_" }
+              if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+              return $null
             }
+            return [pscustomobject]@{ Process = $p; Addr = $addr }
           }
-          Write-Host "=================================================" -ForegroundColor Green
-          Write-Host "   WINDOWS CLOUD RDP IS READY TO CONNECT!" -ForegroundColor Green
-          Write-Host "=================================================" -ForegroundColor Green
-          Write-Host " Provider    : $provider" -ForegroundColor Yellow
-          Write-Host " RDP Address : $addr" -ForegroundColor Yellow
-          Write-Host " Username    : runneradmin (veya admin)" -ForegroundColor Yellow
-          Write-Host " Password    : Run workflow formuna girdigin sifre" -ForegroundColor Yellow
-          if ($provider -eq "pinggy") { Write-Host " Note        : Pinggy ucretsiz tunel 60 dakika sonra kapanir." -ForegroundColor Yellow }
-          Write-Host "=================================================" -ForegroundColor Green
-          $statusBody = @{
-            state       = "success"
-            context     = "rdp-address"
-            description = "runneradmin@$addr"
-            target_url  = "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
-          } | ConvertTo-Json
-          Invoke-RestMethod -Uri "https://api.github.com/repos/${{ github.repository }}/statuses/${{ github.sha }}" -Method Post -Headers @{ Authorization = "Bearer ${{ github.token }}"; Accept = "application/vnd.github+json" } -Body $statusBody -ContentType "application/json"
 
-      - name: Keep-Alive Loop
-        shell: powershell
-        run: |
+          function Start-NgrokTunnel {
+            $p = Start-Process ngrok -ArgumentList "tcp 3389 --region $env:NGROK_REGION" -WindowStyle Hidden -PassThru
+            for ($i = 0; $i -lt 6; $i++) {
+              Start-Sleep -Seconds 2
+              if ($p.HasExited) { break }
+              try {
+                $t = (Invoke-RestMethod -Uri http://127.0.0.1:4040/api/tunnels -TimeoutSec 3).tunnels | Where-Object { $_.proto -eq "tcp" } | Select-Object -First 1
+                if ($t) { return [pscustomobject]@{ Process = $p; Addr = ($t.public_url -replace "^tcp://", "") } }
+              } catch { }
+            }
+            if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+            return $null
+          }
+
+          $addr = $null
+          $provider = $null
+          $tunnel = $null
+          if (Get-Command ngrok -ErrorAction SilentlyContinue) {
+            $tunnel = Start-NgrokTunnel
+            if ($tunnel) { $addr = $tunnel.Addr; $provider = "ngrok" }
+            else { Write-Host "ngrok TCP tuneli acilmadi (ucretsiz planda kart dogrulamasi gerekebilir: ERR_NGROK_8013). Pinggy'ye geciliyor." }
+          }
+          if (-not $addr) {
+            $tunnel = Start-PinggyTunnel
+            if (-not $tunnel) { throw "Tunel acilmadi (ngrok + pinggy denendi)." }
+            $addr = $tunnel.Addr
+            $provider = "pinggy"
+          }
+          Publish-RdpStatus $addr $provider
+
           for ($i = 1; $i -le 355; $i++) {
             Start-Sleep -Seconds 60
-            Write-Host "Keep-Alive: [$(Get-Date -Format 'HH:mm:ss')] VM active ($i min elapsed)..."
+            if ($null -eq $tunnel -or $tunnel.Process.HasExited) {
+              Write-Host "Tunel kapandi (Pinggy 60 dk limiti veya baglanti kopmasi); yeniden aciliyor..."
+              $addr = $null
+              if ($provider -eq "ngrok" -and (Get-Command ngrok -ErrorAction SilentlyContinue)) {
+                $tunnel = Start-NgrokTunnel
+                if ($tunnel) { $addr = $tunnel.Addr }
+              }
+              if (-not $addr) {
+                $provider = "pinggy"
+                $tunnel = $null
+                for ($k = 0; $k -lt 3 -and -not $tunnel; $k++) { $tunnel = Start-PinggyTunnel }
+                if ($tunnel) { $addr = $tunnel.Addr }
+              }
+              if ($addr) { Publish-RdpStatus $addr $provider }
+              else { Write-Host "Tunel yeniden acilamadi; sonraki dakikada tekrar denenecek." }
+            }
+            Write-Host "Keep-Alive: [$(Get-Date -Format 'HH:mm:ss')] VM active ($i min elapsed, tunnel=$provider)..."
           }
