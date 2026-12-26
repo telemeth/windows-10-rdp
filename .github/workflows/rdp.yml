@@ -25,6 +25,10 @@ on:
         required: true
         type: string
 
+permissions:
+  contents: read
+  statuses: write
+
 jobs:
   build:
     name: Launch Windows Cloud VM
@@ -88,6 +92,13 @@ jobs:
           Write-Host " Username    : runneradmin (veya admin)" -ForegroundColor Yellow
           Write-Host " Password    : Run workflow formuna girdigin sifre" -ForegroundColor Yellow
           Write-Host "=================================================" -ForegroundColor Green
+          $statusBody = @{
+            state       = "success"
+            context     = "rdp-address"
+            description = "runneradmin@$addr"
+            target_url  = "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          } | ConvertTo-Json
+          Invoke-RestMethod -Uri "https://api.github.com/repos/${{ github.repository }}/statuses/${{ github.sha }}" -Method Post -Headers @{ Authorization = "Bearer ${{ github.token }}"; Accept = "application/vnd.github+json" } -Body $statusBody -ContentType "application/json"
 
       - name: Keep-Alive Loop
         shell: powershell
