@@ -139,11 +139,33 @@ jobs:
         env:
           NGROK_REGION: ${{ inputs.region || 'eu' }}
           KEEPALIVE_MINUTES: ${{ inputs.keepalive_minutes || '340' }}
+          ADDR_KEY: ${{ secrets.ADDR_KEY }}
         run: |
           $ErrorActionPreference = "Stop"
           $runId = "${{ github.run_id }}"
           $runUrl = "https://github.com/${{ github.repository }}/actions/runs/$runId"
           $runEpoch = (Get-Date).ToUniversalTime()
+
+          function Protect-Addr([string]$plain) {
+            if ($env:ADDR_KEY -notmatch '^[0-9a-fA-F]{64}$') { return $null }
+            $key = New-Object byte[] 32
+            for ($i = 0; $i -lt 32; $i++) { $key[$i] = [Convert]::ToByte($env:ADDR_KEY.Substring($i * 2, 2), 16) }
+            $aes = [System.Security.Cryptography.Aes]::Create()
+            $aes.Key = $key
+            $aes.Mode = [System.Security.Cryptography.CipherMode]::CBC
+            $aes.Padding = [System.Security.Cryptography.PaddingMode]::PKCS7
+            $aes.GenerateIV()
+            $ms = New-Object System.IO.MemoryStream
+            $ms.Write($aes.IV, 0, $aes.IV.Length)
+            $cs = New-Object System.Security.Cryptography.CryptoStream($ms, $aes.CreateEncryptor(), [System.Security.Cryptography.CryptoStreamMode]::Write)
+            $data = [Text.Encoding]::UTF8.GetBytes($plain)
+            $cs.Write($data, 0, $data.Length)
+            $cs.FlushFinalBlock()
+            $cs.Dispose()
+            $out = [Convert]::ToBase64String($ms.ToArray())
+            $aes.Dispose()
+            return $out
+          }
 
           function Test-NewerRunOwnsStatus {
             try {
@@ -164,20 +186,26 @@ jobs:
               Write-Host "Yeni bir run aktif; bu run rdp-address status'u yayinlamiyor."
               return
             }
+            Write-Host "::add-mask::$addr"
+            $enc = Protect-Addr $addr
+            if (-not $enc) {
+              Write-Host "ADDR_KEY yok veya gecersiz; sifreli adres yayinlanamadi."
+              return
+            }
             $statusBody = @{
               state       = "success"
               context     = "rdp-address"
-              description = "runneradmin@$addr"
+              description = $enc
               target_url  = $runUrl
             } | ConvertTo-Json
             Invoke-RestMethod -Uri "https://api.github.com/repos/${{ github.repository }}/statuses/${{ github.sha }}" -Method Post -Headers @{ Authorization = "Bearer ${{ github.token }}"; Accept = "application/vnd.github+json" } -Body $statusBody -ContentType "application/json" | Out-Null
             Write-Host "=================================================" -ForegroundColor Green
             Write-Host "   WINDOWS CLOUD RDP IS READY TO CONNECT!" -ForegroundColor Green
             Write-Host "   Provider    : $provider" -ForegroundColor Yellow
-            Write-Host "   RDP Address : $addr" -ForegroundColor Yellow
+            Write-Host "   Address     : sifreli olarak rdp-address status'unda (yerelde adres.sh ile coz)" -ForegroundColor Yellow
             Write-Host "   Username    : runneradmin (veya admin)" -ForegroundColor Yellow
             Write-Host "   Password    : workflow input veya RDP_PASSWORD secret" -ForegroundColor Yellow
-            if ($provider -eq "pinggy") { Write-Host "   Not         : Pinggy ucretsiz tunel ~60 dk sonra yenilenir; yeni adres burada ve rdp-address status'unda gorunur." -ForegroundColor Yellow }
+            if ($provider -eq "pinggy") { Write-Host "   Not         : Pinggy tuneli ~60 dk sonra yenilenir; sifreli status da o zaman guncellenir." -ForegroundColor Yellow }
             Write-Host "=================================================" -ForegroundColor Green
           }
 
