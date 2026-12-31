@@ -33,6 +33,10 @@ on:
         description: "Kalici tutulacak yollar, ; ile ayrilmis (bos: Desktop;Documents;Downloads;Pictures;Videos;Music)"
         required: false
         type: string
+      slot:
+        description: "Durum kanali etiketi (bos: rdp-address; ornek: 1 -> rdp-address-1)"
+        required: false
+        type: string
   schedule:
     # Her 5 saatte yeni run; run ~5 saat 45 dk yasar, boylece ~45 dk overlap ile kesinti olmaz.
     - cron: "0 */5 * * *"
@@ -140,11 +144,14 @@ jobs:
           NGROK_REGION: ${{ inputs.region || 'eu' }}
           KEEPALIVE_MINUTES: ${{ inputs.keepalive_minutes || '340' }}
           ADDR_KEY: ${{ secrets.ADDR_KEY }}
+          STATUS_SLOT: ${{ inputs.slot || '' }}
         run: |
           $ErrorActionPreference = "Stop"
           $runId = "${{ github.run_id }}"
           $runUrl = "https://github.com/${{ github.repository }}/actions/runs/$runId"
           $runEpoch = (Get-Date).ToUniversalTime()
+          $statusContext = "rdp-address"
+          if (-not [string]::IsNullOrWhiteSpace($env:STATUS_SLOT)) { $statusContext = "rdp-address-" + ($env:STATUS_SLOT -replace '[^A-Za-z0-9_-]', '') }
 
           function Protect-Addr([string]$plain) {
             if ($env:ADDR_KEY -notmatch '^[0-9a-fA-F]{64}$') { return $null }
@@ -171,7 +178,7 @@ jobs:
             try {
               $resp = Invoke-RestMethod -Uri "https://api.github.com/repos/${{ github.repository }}/commits/${{ github.sha }}/statuses?per_page=30" -Headers @{ Authorization = "Bearer ${{ github.token }}"; Accept = "application/vnd.github+json" } -TimeoutSec 10
               foreach ($s in $resp) {
-                if ($s.context -ne "rdp-address") { continue }
+                if ($s.context -ne $statusContext) { continue }
                 if ($s.target_url -match "/runs/$runId$") { return $false }
                 $t = [datetime]::Parse($s.created_at).ToUniversalTime()
                 if ($t -ge $runEpoch) { return $true }
@@ -194,7 +201,7 @@ jobs:
             }
             $statusBody = @{
               state       = "success"
-              context     = "rdp-address"
+              context     = $statusContext
               description = $enc
               target_url  = $runUrl
             } | ConvertTo-Json
