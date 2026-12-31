@@ -21,12 +21,24 @@ on:
           - in
           - sa
       password:
-        description: "RDP sifresi (runneradmin + admin icin)"
-        required: true
+        description: "RDP sifresi (bos birakilabilir: RDP_PASSWORD secret'i kullanilir)"
+        required: false
         type: string
+      keepalive_minutes:
+        description: "VM kac dakika acik kalsin (varsayilan 340, max 355)"
+        required: false
+        default: "340"
+        type: string
+      persist_paths:
+        description: "Kalici tutulacak yollar, ; ile ayrilmis (bos: Desktop;Documents;Downloads;Pictures;Videos;Music)"
+        required: false
+        type: string
+  schedule:
+    # Her 5 saatte yeni run; run ~5 saat 45 dk yasar, boylece ~45 dk overlap ile kesinti olmaz.
+    - cron: "0 */5 * * *"
 
 permissions:
-  contents: read
+  contents: write
   statuses: write
 
 jobs:
@@ -34,6 +46,9 @@ jobs:
     name: Launch Windows Cloud VM
     runs-on: windows-latest
     timeout-minutes: 360
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PERSIST_TAG: vds-data
 
     steps:
       - name: Setup Ngrok
@@ -58,11 +73,17 @@ jobs:
 
       - name: Enable RDP
         shell: powershell
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
         run: |
           $ErrorActionPreference = "Stop"
-          $payload = Get-Content $env:GITHUB_EVENT_PATH -Raw | ConvertFrom-Json
-          $pw = [string]$payload.inputs.password
-          if ([string]::IsNullOrWhiteSpace($pw)) { throw "password input bos." }
+          $pw = ""
+          if (Test-Path $env:GITHUB_EVENT_PATH) {
+            $payload = Get-Content $env:GITHUB_EVENT_PATH -Raw | ConvertFrom-Json
+            if ($payload.inputs -and $payload.inputs.password) { $pw = [string]$payload.inputs.password }
+          }
+          if ([string]::IsNullOrWhiteSpace($pw)) { $pw = [string]$env:RDP_PASSWORD }
+          if ([string]::IsNullOrWhiteSpace($pw)) { throw "password yok (workflow input veya RDP_PASSWORD secret)." }
           Write-Host "::add-mask::$pw"
           $sec = ConvertTo-SecureString $pw -AsPlainText -Force
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0
@@ -79,19 +100,75 @@ jobs:
           if ('admin' -notin $members) { Add-LocalGroupMember -Group $adminGroup -Member admin }
           Write-Host "RDP enabled; runneradmin + admin ready."
 
+      - name: Restore Persistent Data
+        shell: powershell
+        env:
+          PERSIST_PASSWORD: ${{ secrets.PERSIST_PASSWORD }}
+        run: |
+          $ErrorActionPreference = "Continue"
+          if ([string]::IsNullOrWhiteSpace($env:PERSIST_PASSWORD)) { Write-Host "PERSIST_PASSWORD yok; geri yukleme atlandi."; exit 0 }
+          $tag = $env:PERSIST_TAG
+          $lines = gh api "repos/$env:GITHUB_REPOSITORY/releases/tags/$tag" --jq '.assets[] | "\(.name) \(.id)"' 2>$null
+          if (-not $lines) { Write-Host "Kalici veri yok (ilk calistirma)."; exit 0 }
+          $groups = @{}
+          foreach ($l in @($lines)) {
+            if ($l -match '^vds-(\d+)\.7z(\.\d{3})?\s') {
+              $rid = [long]$Matches[1]
+              if (-not $groups.ContainsKey($rid)) { $groups[$rid] = @() }
+              $groups[$rid] += ($l -split '\s+')[0]
+            }
+          }
+          if ($groups.Count -eq 0) { Write-Host "Uygun yedek bulunamadi."; exit 0 }
+          $latest = ($groups.Keys | Sort-Object -Descending | Select-Object -First 1)
+          $dir = "C:\vds-restore"
+          if (Test-Path $dir) { Remove-Item $dir -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          foreach ($f in $groups[$latest]) {
+            gh release download $tag -R $env:GITHUB_REPOSITORY --pattern $f --dir $dir --clobber 2>$null
+          }
+          $archive = Join-Path $dir "vds-$latest.7z"
+          if (-not (Test-Path $archive)) { $archive = Join-Path $dir "vds-$latest.7z.001" }
+          if (-not (Test-Path $archive)) { Write-Host "Arsiv indirilemedi."; exit 0 }
+          $sevenZip = Join-Path $env:ProgramFiles "7-Zip\7z.exe"
+          if (-not (Test-Path $sevenZip)) { $sevenZip = "7z" }
+          & $sevenZip x $archive "-o$env:SystemDrive\" -y "-p$env:PERSIST_PASSWORD" | Select-Object -Last 5
+          Write-Host "Geri yukleme tamam (run $latest, exit=$LASTEXITCODE)."
+
       - name: Display Connection Credentials + Keep-Alive
         shell: powershell
         env:
-          NGROK_REGION: ${{ inputs.region }}
+          NGROK_REGION: ${{ inputs.region || 'eu' }}
+          KEEPALIVE_MINUTES: ${{ inputs.keepalive_minutes || '340' }}
         run: |
           $ErrorActionPreference = "Stop"
+          $runId = "${{ github.run_id }}"
+          $runUrl = "https://github.com/${{ github.repository }}/actions/runs/$runId"
+          $runEpoch = (Get-Date).ToUniversalTime()
+
+          function Test-NewerRunOwnsStatus {
+            try {
+              $resp = Invoke-RestMethod -Uri "https://api.github.com/repos/${{ github.repository }}/commits/${{ github.sha }}/statuses?per_page=30" -Headers @{ Authorization = "Bearer ${{ github.token }}"; Accept = "application/vnd.github+json" } -TimeoutSec 10
+              foreach ($s in $resp) {
+                if ($s.context -ne "rdp-address") { continue }
+                if ($s.target_url -match "/runs/$runId$") { return $false }
+                $t = [datetime]::Parse($s.created_at).ToUniversalTime()
+                if ($t -ge $runEpoch) { return $true }
+                return $false
+              }
+            } catch { }
+            return $false
+          }
 
           function Publish-RdpStatus([string]$addr, [string]$provider) {
+            if (Test-NewerRunOwnsStatus) {
+              Write-Host "Yeni bir run aktif; bu run rdp-address status'u yayinlamiyor."
+              return
+            }
             $statusBody = @{
               state       = "success"
               context     = "rdp-address"
               description = "runneradmin@$addr"
-              target_url  = "https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+              target_url  = $runUrl
             } | ConvertTo-Json
             Invoke-RestMethod -Uri "https://api.github.com/repos/${{ github.repository }}/statuses/${{ github.sha }}" -Method Post -Headers @{ Authorization = "Bearer ${{ github.token }}"; Accept = "application/vnd.github+json" } -Body $statusBody -ContentType "application/json" | Out-Null
             Write-Host "=================================================" -ForegroundColor Green
@@ -99,7 +176,7 @@ jobs:
             Write-Host "   Provider    : $provider" -ForegroundColor Yellow
             Write-Host "   RDP Address : $addr" -ForegroundColor Yellow
             Write-Host "   Username    : runneradmin (veya admin)" -ForegroundColor Yellow
-            Write-Host "   Password    : Run workflow formuna girdigin sifre" -ForegroundColor Yellow
+            Write-Host "   Password    : workflow input veya RDP_PASSWORD secret" -ForegroundColor Yellow
             if ($provider -eq "pinggy") { Write-Host "   Not         : Pinggy ucretsiz tunel ~60 dk sonra yenilenir; yeni adres burada ve rdp-address status'unda gorunur." -ForegroundColor Yellow }
             Write-Host "=================================================" -ForegroundColor Green
           }
@@ -168,7 +245,12 @@ jobs:
           }
           Publish-RdpStatus $addr $provider
 
-          for ($i = 1; $i -le 355; $i++) {
+          $minutes = 340
+          if ($env:KEEPALIVE_MINUTES -match '^\d+$') { $minutes = [int]$env:KEEPALIVE_MINUTES }
+          if ($minutes -lt 1) { $minutes = 1 }
+          if ($minutes -gt 355) { $minutes = 355 }
+
+          for ($i = 1; $i -le $minutes; $i++) {
             Start-Sleep -Seconds 60
             if ($null -eq $tunnel -or $tunnel.Process.HasExited) {
               Write-Host "Tunel kapandi (Pinggy 60 dk limiti veya baglanti kopmasi); yeniden aciliyor..."
@@ -186,5 +268,64 @@ jobs:
               if ($addr) { Publish-RdpStatus $addr $provider }
               else { Write-Host "Tunel yeniden acilamadi; sonraki dakikada tekrar denenecek." }
             }
-            Write-Host "Keep-Alive: [$(Get-Date -Format 'HH:mm:ss')] VM active ($i min elapsed, tunnel=$provider)..."
+            Write-Host "Keep-Alive: [$(Get-Date -Format 'HH:mm:ss')] VM active ($i/$minutes min elapsed, tunnel=$provider)..."
           }
+
+      - name: Save Persistent Data
+        if: always()
+        shell: powershell
+        env:
+          PERSIST_PASSWORD: ${{ secrets.PERSIST_PASSWORD }}
+          PERSIST_PATHS: ${{ inputs.persist_paths || vars.PERSIST_PATHS || '' }}
+        run: |
+          $ErrorActionPreference = "Continue"
+          if ([string]::IsNullOrWhiteSpace($env:PERSIST_PASSWORD)) { Write-Host "PERSIST_PASSWORD yok; kayit atlandi."; exit 0 }
+          $profileDir = $env:USERPROFILE
+          $entries = @()
+          if (-not [string]::IsNullOrWhiteSpace($env:PERSIST_PATHS)) {
+            $entries = @($env:PERSIST_PATHS -split ';' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+          }
+          if (@($entries).Count -eq 0) { $entries = @("Desktop","Documents","Downloads","Pictures","Videos","Music") }
+          $rels = @()
+          foreach ($e in $entries) {
+            $full = if ($e -match '^[A-Za-z]:') { $e } else { Join-Path $profileDir $e }
+            if (Test-Path $full) { $rels += ($full -replace '^[A-Za-z]:\\', '') }
+          }
+          if ($rels.Count -eq 0) { Write-Host "Kalici tutulacak klasor bulunamadi."; exit 0 }
+          $work = "C:\vds-backup"
+          if (Test-Path $work) { Remove-Item $work -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $work | Out-Null
+          $archive = Join-Path $work "vds-$env:GITHUB_RUN_ID.7z"
+          $sevenZip = Join-Path $env:ProgramFiles "7-Zip\7z.exe"
+          if (-not (Test-Path $sevenZip)) { $sevenZip = "7z" }
+          Push-Location $env:SystemDrive\
+          try {
+            & $sevenZip a -t7z -mx=3 "-p$env:PERSIST_PASSWORD" -mhe=on -v1500m $archive @rels | Out-Null
+            $code = $LASTEXITCODE
+          } finally { Pop-Location }
+          if ($code -ne 0) { Write-Host "7z hata kodu: $code"; exit 0 }
+          $files = @(Get-ChildItem "$work\vds-$env:GITHUB_RUN_ID.7z*" | ForEach-Object { $_.FullName })
+          $total = ($files | ForEach-Object { (Get-Item $_).Length } | Measure-Object -Sum).Sum
+          Write-Host "Arsiv: $($files.Count) parca, $([math]::Round($total/1MB,1)) MB, yollar: $($rels -join ', ')"
+          $tag = $env:PERSIST_TAG
+          gh release view $tag -R $env:GITHUB_REPOSITORY *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag -R $env:GITHUB_REPOSITORY --title "VDS Persistent Data" --notes "Encrypted data backup used by Windows-RDP workflow." --latest=false
+          }
+          gh release upload $tag @files -R $env:GITHUB_REPOSITORY --clobber
+          if ($LASTEXITCODE -ne 0) { Write-Host "Yukleme basarisiz."; exit 0 }
+          $assetLines = gh api "repos/$env:GITHUB_REPOSITORY/releases/tags/$tag" --jq '.assets[] | "\(.id) \(.name)"' 2>$null
+          $byRun = @{}
+          foreach ($l in @($assetLines)) {
+            if ($l -match '^(\d+)\s+vds-(\d+)\.7z') {
+              $aid = $Matches[1]; $rid = [long]$Matches[2]
+              if (-not $byRun.ContainsKey($rid)) { $byRun[$rid] = @() }
+              $byRun[$rid] += $aid
+            }
+          }
+          $keep = @($byRun.Keys | Sort-Object -Descending | Select-Object -First 2)
+          foreach ($rid in $byRun.Keys) {
+            if ($keep -contains $rid) { continue }
+            foreach ($aid in $byRun[$rid]) { gh api -X DELETE "repos/$env:GITHUB_REPOSITORY/releases/assets/$aid" 2>$null | Out-Null }
+          }
+          Write-Host "Kalici veri kaydedildi (run $env:GITHUB_RUN_ID)."
