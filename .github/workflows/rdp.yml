@@ -38,16 +38,49 @@ on:
         required: false
         type: string
   schedule:
-    # Her 5 saatte yeni run; run ~5 saat 45 dk yasar, boylece ~45 dk overlap ile kesinti olmaz.
-    - cron: "0 */5 * * *"
+    # Her 30 dk'da bir gate calisir; aktif instance yoksa yeni VDS acilir.
+    # Run ~5 saat 47 dk yasar, sonraki 30 dk'lik tetiklemede yenisi baslar => efektif ~6 saatte bir.
+    # Sabit 6 saatlik cron yerine gate kullaniliyor: GitHub schedule gecikmeleri/atlamalari telafi edilir.
+    - cron: "*/30 * * * *"
 
 permissions:
   contents: write
   statuses: write
+  actions: read
 
 jobs:
+  gate:
+    name: Gate (aktif instance var mi)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      start: ${{ steps.decide.outputs.start }}
+    steps:
+      - name: Check active runs
+        id: decide
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "${{ github.event_name }}" != "schedule" ]; then
+            echo "Manual tetikleme: baslatiliyor."
+            echo "start=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          ACTIVE=$(curl -s -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/workflows/rdp.yml/runs?status=in_progress&per_page=50" \
+            | python3 -c "import sys,json; me=sys.argv[1]; d=json.load(sys.stdin); print(sum(1 for r in d.get('workflow_runs',[]) if str(r['id'])!=me))" "${{ github.run_id }}")
+          echo "Diger aktif run sayisi: ${ACTIVE:-bilinmiyor}"
+          if [ "$ACTIVE" = "0" ]; then
+            echo "start=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "start=false" >> "$GITHUB_OUTPUT"
+          fi
+
   build:
     name: Launch Windows Cloud VM
+    needs: gate
+    if: needs.gate.outputs.start == 'true'
     runs-on: windows-latest
     timeout-minutes: 360
     env:
@@ -145,6 +178,9 @@ jobs:
           KEEPALIVE_MINUTES: ${{ inputs.keepalive_minutes || '340' }}
           ADDR_KEY: ${{ secrets.ADDR_KEY }}
           STATUS_SLOT: ${{ inputs.slot || '' }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
         run: |
           $ErrorActionPreference = "Stop"
           $runId = "${{ github.run_id }}"
@@ -152,6 +188,26 @@ jobs:
           $runEpoch = (Get-Date).ToUniversalTime()
           $statusContext = "rdp-address"
           if (-not [string]::IsNullOrWhiteSpace($env:STATUS_SLOT)) { $statusContext = "rdp-address-" + ($env:STATUS_SLOT -replace '[^A-Za-z0-9_-]', '') }
+          $rdpPw = ""
+          if (Test-Path $env:GITHUB_EVENT_PATH) {
+            try {
+              $payload = Get-Content $env:GITHUB_EVENT_PATH -Raw | ConvertFrom-Json
+              if ($payload.inputs -and $payload.inputs.password) { $rdpPw = [string]$payload.inputs.password }
+            } catch { }
+          }
+          if ([string]::IsNullOrWhiteSpace($rdpPw)) { $rdpPw = [string]$env:RDP_PASSWORD }
+
+          function Send-Telegram([string]$text) {
+            if ([string]::IsNullOrWhiteSpace($env:TELEGRAM_BOT_TOKEN) -or [string]::IsNullOrWhiteSpace($env:TELEGRAM_CHAT_ID)) { return }
+            try {
+              $body = @{ chat_id = $env:TELEGRAM_CHAT_ID; text = $text; disable_web_page_preview = $true } | ConvertTo-Json -Compress
+              $bytes = [Text.Encoding]::UTF8.GetBytes($body)
+              Invoke-RestMethod -Uri "https://api.telegram.org/bot$($env:TELEGRAM_BOT_TOKEN)/sendMessage" -Method Post -ContentType "application/json; charset=utf-8" -Body $bytes -TimeoutSec 15 | Out-Null
+              Write-Host "Telegram bildirimi gonderildi."
+            } catch {
+              Write-Host "Telegram gonderilemedi: $($_.Exception.Message)"
+            }
+          }
 
           function Protect-Addr([string]$plain) {
             if ($env:ADDR_KEY -notmatch '^[0-9a-fA-F]{64}$') { return $null }
@@ -188,7 +244,7 @@ jobs:
             return $false
           }
 
-          function Publish-RdpStatus([string]$addr, [string]$provider) {
+          function Publish-RdpStatus([string]$addr, [string]$provider, [bool]$isNew) {
             if (Test-NewerRunOwnsStatus) {
               Write-Host "Yeni bir run aktif; bu run rdp-address status'u yayinlamiyor."
               return
@@ -214,6 +270,20 @@ jobs:
             Write-Host "   Password    : workflow input veya RDP_PASSWORD secret" -ForegroundColor Yellow
             if ($provider -eq "pinggy") { Write-Host "   Not         : Pinggy tuneli ~60 dk sonra yenilenir; sifreli status da o zaman guncellenir." -ForegroundColor Yellow }
             Write-Host "=================================================" -ForegroundColor Green
+            if (-not [string]::IsNullOrWhiteSpace($rdpPw)) { Write-Host "::add-mask::$rdpPw" }
+            $title = if ($isNew) { "YENI VDS HAZIR" } else { "VDS ADRESI YENILENDI" }
+            if ($statusContext -ne "rdp-address") { $title = "$title (slot $($env:STATUS_SLOT))" }
+            $pwLine = if ([string]::IsNullOrWhiteSpace($rdpPw)) { "Sifre: (RDP_PASSWORD secret)" } else { "Sifre: $rdpPw" }
+            $msgLines = @(
+              $title,
+              "Adres: $addr",
+              "Kullanici: runneradmin (veya admin)",
+              $pwLine,
+              "Run: $runUrl",
+              "Not: Pinggy adresi ~saatte bir degisir; guncel adres geldikce buraya yazilir.",
+              "Kalici klasorler: Desktop, Documents, Downloads, Pictures, Videos, Music"
+            )
+            Send-Telegram ($msgLines -join "`n")
           }
 
           function Start-PinggyTunnel {
@@ -278,7 +348,7 @@ jobs:
             $addr = $tunnel.Addr
             $provider = "pinggy"
           }
-          Publish-RdpStatus $addr $provider
+          Publish-RdpStatus $addr $provider $true
 
           $minutes = 340
           if ($env:KEEPALIVE_MINUTES -match '^\d+$') { $minutes = [int]$env:KEEPALIVE_MINUTES }
@@ -300,7 +370,7 @@ jobs:
                 for ($k = 0; $k -lt 3 -and -not $tunnel; $k++) { $tunnel = Start-PinggyTunnel }
                 if ($tunnel) { $addr = $tunnel.Addr }
               }
-              if ($addr) { Publish-RdpStatus $addr $provider }
+              if ($addr) { Publish-RdpStatus $addr $provider $false }
               else { Write-Host "Tunel yeniden acilamadi; sonraki dakikada tekrar denenecek." }
             }
             Write-Host "Keep-Alive: [$(Get-Date -Format 'HH:mm:ss')] VM active ($i/$minutes min elapsed, tunnel=$provider)..."
