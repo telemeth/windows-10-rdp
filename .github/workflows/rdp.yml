@@ -38,15 +38,15 @@ on:
         required: false
         type: string
   schedule:
-    # Her 30 dk'da bir gate calisir; aktif instance yoksa yeni VDS acilir.
-    # Run ~5 saat 47 dk yasar, sonraki 30 dk'lik tetiklemede yenisi baslar => efektif ~6 saatte bir.
-    # Sabit 6 saatlik cron yerine gate kullaniliyor: GitHub schedule gecikmeleri/atlamalari telafi edilir.
+    # Otomatik zincir: her run biterken sonraki run'i workflow_dispatch ile kendisi baslatir
+    # (~5 saat 43 dk'da bir). Bu cron sadece yedek: zincir kirilirsa 30 dk icinde yeniden baslatir.
+    # Run ~5 saat 41 dk yasar; ust uste binmeyi gate engeller.
     - cron: "*/30 * * * *"
 
 permissions:
   contents: write
   statuses: write
-  actions: read
+  actions: write
 
 jobs:
   gate:
@@ -68,9 +68,9 @@ jobs:
             exit 0
           fi
           ACTIVE=$(curl -s -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/repos/${{ github.repository }}/actions/workflows/rdp.yml/runs?status=in_progress&per_page=50" \
-            | python3 -c "import sys,json; me=sys.argv[1]; d=json.load(sys.stdin); print(sum(1 for r in d.get('workflow_runs',[]) if str(r['id'])!=me))" "${{ github.run_id }}")
-          echo "Diger aktif run sayisi: ${ACTIVE:-bilinmiyor}"
+            "https://api.github.com/repos/${{ github.repository }}/actions/workflows/rdp.yml/runs?per_page=50" \
+            | python3 -c "import sys,json; me=sys.argv[1]; d=json.load(sys.stdin); print(sum(1 for r in d.get('workflow_runs',[]) if str(r['id'])!=me and r.get('status')!='completed'))" "${{ github.run_id }}")
+          echo "Diger aktif/kuyrukta run sayisi: ${ACTIVE:-bilinmiyor}"
           if [ "$ACTIVE" = "0" ]; then
             echo "start=true" >> "$GITHUB_OUTPUT"
           else
@@ -172,6 +172,7 @@ jobs:
           Write-Host "Geri yukleme tamam (run $latest, exit=$LASTEXITCODE)."
 
       - name: Display Connection Credentials + Keep-Alive
+        id: rdp
         shell: powershell
         env:
           NGROK_REGION: ${{ inputs.region || 'eu' }}
@@ -434,3 +435,27 @@ jobs:
             foreach ($aid in $byRun[$rid]) { gh api -X DELETE "repos/$env:GITHUB_REPOSITORY/releases/assets/$aid" 2>$null | Out-Null }
           }
           Write-Host "Kalici veri kaydedildi (run $env:GITHUB_RUN_ID)."
+
+      - name: Dispatch Next Run
+        if: always() && steps.rdp.outcome == 'success'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ -n "${{ inputs.slot }}" ]; then
+            echo "Slot run; otomatik zincir dispatch edilmiyor."
+            exit 0
+          fi
+          ACTIVE=$(curl -s -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/workflows/rdp.yml/runs?per_page=50" \
+            | python3 -c "import sys,json; me=sys.argv[1]; d=json.load(sys.stdin); print(sum(1 for r in d.get('workflow_runs',[]) if str(r['id'])!=me and r.get('status')!='completed'))" "${{ github.run_id }}")
+          if [ "${ACTIVE:-1}" != "0" ]; then
+            echo "Baska aktif/kuyrukta run var (${ACTIVE:-bilinmiyor}); sonraki run dispatch edilmedi."
+            exit 0
+          fi
+          CODE=$(curl -s -o /dev/null -w "%{http_code}" -X POST \
+            -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/workflows/rdp.yml/dispatches" \
+            -d '{"ref":"main"}')
+          echo "Sonraki run dispatch HTTP $CODE"
+          if [ "$CODE" != "204" ]; then exit 1; fi
